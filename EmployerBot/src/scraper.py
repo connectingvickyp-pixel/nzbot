@@ -1,4 +1,5 @@
 import asyncio
+import re
 from src import config
 from src.helpers import log_message, clean_text
 
@@ -8,55 +9,96 @@ class Scraper:
     def __init__(self, page):
         self.page = page
 
+    def normalize(self, text):
+        """Normalizes text for comparison."""
+        if not text:
+            return ""
+        # Lowercase, remove non-alphanumeric, and strip
+        text = text.lower()
+        text = re.sub(r'[^a-z0-9]', ' ', text)
+        return ' '.join(text.split())
+
     async def search_company(self, company_name):
-        """Performs a search for a company name."""
+        """Performs a search for a company name with fallback logic."""
         log_message(f"Searching for: {company_name}")
 
-        # Clear search and fill
+        # Attempt 1: Enter key
         await self.page.fill(config.SEARCH_INPUT, "")
         await self.page.fill(config.SEARCH_INPUT, company_name)
         await self.page.press(config.SEARCH_INPUT, "Enter")
+        await asyncio.sleep(config.SEARCH_DELAY)
 
-        # Wait for results or 'no results' message
-        try:
-            # We wait for either the results to show up or the no results text
+        # Attempt 2: Search Button if no results yet or just to be sure
+        if await self.is_no_results():
+            log_message("Attempting search via Search Button...")
+            await self.page.click(config.SEARCH_BUTTON)
             await asyncio.sleep(config.SEARCH_DELAY)
 
-            # Check for "Displaying 0 - 0 of 0 results"
-            # It's better to look for the results container text
-            results_text = await self.page.inner_text("body")
-            if config.NO_RESULTS_TEXT in results_text:
-                log_message(f"No results found for {company_name}")
-                return None
+        # Attempt 3: Re-enter and Search if still no results
+        if await self.is_no_results():
+            log_message("Re-entering search term and clicking Search Button...")
+            await self.page.fill(config.SEARCH_INPUT, "")
+            await self.page.fill(config.SEARCH_INPUT, company_name)
+            await self.page.click(config.SEARCH_BUTTON)
+            await asyncio.sleep(config.SEARCH_DELAY)
 
-            # Try to find a link that contains the company name
-            # Sometimes the exact name isn't a single element text,
-            # so we look for any element in the results list.
-
-            # The structure from v10 was that the name is a clickable element
-            # Let's try to click the first element in the results that isn't a header
-            # Based on the screenshot, clicking the company name works.
-
-            # Search specifically for the company name in the results container
-            result_selector = f"text={company_name}"
-            try:
-                # Wait for the text to appear
-                await self.page.wait_for_selector(result_selector, timeout=5000)
-                await self.page.click(result_selector)
-                await asyncio.sleep(1) # Wait for expansion
-                return await self.extract_data(company_name)
-            except Exception:
-                # Fallback: if exact text click fails, maybe try first matching result
-                log_message(f"Company {company_name} link not visible in results, trying first matching result...")
-                # There's usually a results list. Let's look for any result item.
-                # In the screenshot, it's a div with company name.
-                pass
-
+        if await self.is_no_results():
+            log_message(f"No results found for {company_name}")
             return None
+
+        # Try to find matching result link
+        try:
+            # Get all result card titles/links
+            # We look for links within the results container
+            links = self.page.locator(f"{config.RESULTS_CONTAINER} a")
+            count = await links.count()
+
+            normalized_search = self.normalize(company_name)
+
+            for i in range(count):
+                link_text = await links.nth(i).inner_text()
+                if normalized_search in self.normalize(link_text):
+                    log_message(f"Found matching result: {link_text}")
+                    await links.nth(i).click()
+                    await asyncio.sleep(1) # Wait for expansion
+                    return await self.extract_data(company_name)
+
+            # If no normalized match found in links, try clicking the first result if it exists
+            if count > 0:
+                log_message("No exact normalized match, clicking first result as fallback...")
+                await links.nth(0).click()
+                await asyncio.sleep(1)
+                return await self.extract_data(company_name)
 
         except Exception as e:
-            log_message(f"Error searching {company_name}: {str(e)}", level="error")
-            return None
+            log_message(f"Error finding matching result for {company_name}: {str(e)}", level="error")
+
+        return None
+
+    async def is_no_results(self):
+        """Checks multiple signals to determine if no results were found."""
+        try:
+            # 1. Check for 'no results' text
+            content = await self.page.inner_text("body")
+            if config.NO_RESULTS_TEXT in content:
+                return True
+
+            # 2. Check result card count
+            cards = self.page.locator(config.RESULT_CARD)
+            if await cards.count() == 0:
+                # Double check if results container even has anything
+                container_html = await self.page.inner_html(config.RESULTS_CONTAINER)
+                if not container_html.strip():
+                    return True
+
+            # 3. Check for company link detection (redundant but safe)
+            links = self.page.locator(f"{config.RESULTS_CONTAINER} a")
+            if await links.count() == 0:
+                return True
+
+            return False
+        except Exception:
+            return True # Assume no results on error during check
 
     async def extract_data(self, company_name):
         """Extracts company details from the expanded result card."""
